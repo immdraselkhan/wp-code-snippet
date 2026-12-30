@@ -10,6 +10,9 @@ class WCS_Engine {
 	 
 	protected $running_id = null;
 
+	protected $executed_php_ids = array();
+	protected $probe_candidate = null;
+
 	 
 	protected $probe_token = '';
 
@@ -93,6 +96,8 @@ class WCS_Engine {
 		}
 
 		$this->probe_started = true;
+		$this->probe_candidate = $snippet;
+		$buffer_level = ob_get_level();
 
 		try {
 			ob_start();
@@ -100,7 +105,7 @@ class WCS_Engine {
 			eval( $code );  
 			ob_end_clean();
 		} catch ( Throwable $e ) {
-			if ( ob_get_level() ) {
+			while ( ob_get_level() > $buffer_level ) {
 				ob_end_clean();
 			}
 			set_transient(
@@ -338,11 +343,28 @@ class WCS_Engine {
 
 	 
 	protected function execute_php( $snippet ) {
+		$id = (string) $snippet['id'];
+		if ( isset( $this->executed_php_ids[ $id ] ) ) {
+			return;
+		}
+
+		// The candidate has already been evaluated in this probe request.
+		if ( null !== $this->probe_candidate ) {
+			$candidate = $this->probe_candidate;
+			$candidate_id = (string) ( $candidate['id'] ?? '' );
+			if ( ( '' !== $candidate_id && '0' !== $candidate_id && $candidate_id === $id ) ||
+				( ( '' === $candidate_id || '0' === $candidate_id ) &&
+				WCS_Validator::normalize_php_code( $candidate['code'] ?? '' ) === WCS_Validator::normalize_php_code( $snippet['code'] ) ) ) {
+				return;
+			}
+		}
+
+		$this->executed_php_ids[ $id ] = true;
 		$this->running_id = $snippet['id'];
 
 		 
 		 
-		update_option( 'wcs_currently_running', $snippet['id'], false );
+		$buffer_level = ob_get_level();
 
 		try {
 			ob_start();
@@ -351,13 +373,20 @@ class WCS_Engine {
 			eval( $code );  
 			ob_end_flush();
 
-			WCS_DB::increment_run_count( $snippet['id'] );
+			if ( ! $this->probe_started ) {
+				WCS_DB::increment_run_count( $snippet['id'] );
+			}
 		} catch ( Throwable $e ) {
-			ob_end_clean();
-			$this->deactivate_with_error( $snippet['id'], $e->getMessage() );
+			while ( ob_get_level() > $buffer_level ) {
+				ob_end_clean();
+			}
+			if ( ! $this->probe_started ) {
+				$this->deactivate_with_error( $snippet['id'], $e->getMessage() );
+			} else {
+				set_transient( 'wcs_probe_result_' . $this->probe_token, array( 'success' => false, 'message' => $e->getMessage() ), 60 );
+			}
 		}
 
-		delete_option( 'wcs_currently_running' );
 		$this->running_id = null;
 	}
 
@@ -368,12 +397,14 @@ class WCS_Engine {
 			return;
 		}
 
-		$running_id = get_option( 'wcs_currently_running' );
+		$running_id = $this->running_id;
+		if ( $this->probe_started ) {
+			return;
+		}
 		if ( ! $running_id ) {
 			return;
 		}
 
-		delete_option( 'wcs_currently_running' );
 		$this->deactivate_with_error( $running_id, $error['message'] . ' in ' . $error['file'] . ' on line ' . $error['line'] );
 	}
 
